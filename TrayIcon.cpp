@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 // NB: We resolve Shell_NotifyIconW dynamically instead of linking shell32.lib.
 // A static import of shell32 breaks Verifier'd CRT initialization on some
@@ -595,6 +596,155 @@ int SlotFromCommandId(UINT id) {
 	return -1;
 }
 
+struct DarkMenuItem {
+	wchar_t text[160];
+	bool sep;
+	bool checked;
+	bool defItem;
+	bool hasSub;
+};
+
+HFONT g_menuFont;
+HFONT g_menuBoldFont;
+
+void EnableDarkMenus() {
+	HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+	if (ux) {
+		using SetAppModeFn = int(WINAPI*)(int);
+		using FlushMenuFn = void(WINAPI*)();
+		auto setMode = reinterpret_cast<SetAppModeFn>(GetProcAddress(ux, MAKEINTRESOURCEA(135)));
+		auto flush = reinterpret_cast<FlushMenuFn>(GetProcAddress(ux, MAKEINTRESOURCEA(136)));
+		if (setMode) {
+			setMode(1); // AllowDark
+		}
+		if (flush) {
+			flush();
+		}
+	}
+	if (!g_menuFont) {
+		g_menuFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, VARIABLE_PITCH, L"Segoe UI");
+	}
+	if (!g_menuBoldFont) {
+		g_menuBoldFont = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, VARIABLE_PITCH, L"Segoe UI");
+	}
+}
+
+void ConvertMenuToOwnerDraw(HMENU menu, std::vector<DarkMenuItem>& items) {
+	const int count = GetMenuItemCount(menu);
+	for (int i = 0; i < count; ++i) {
+		wchar_t buf[160] = {};
+		MENUITEMINFOW mii = {};
+		mii.cbSize = sizeof(mii);
+		mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_STRING | MIIM_SUBMENU;
+		mii.dwTypeData = buf;
+		mii.cch = _countof(buf);
+		if (!GetMenuItemInfoW(menu, i, TRUE, &mii)) {
+			continue;
+		}
+		DarkMenuItem d = {};
+		d.sep = (mii.fType & MFT_SEPARATOR) != 0;
+		d.checked = (mii.fState & MFS_CHECKED) != 0;
+		d.defItem = (mii.fState & MFS_DEFAULT) != 0;
+		d.hasSub = (mii.hSubMenu != nullptr);
+		lstrcpynW(d.text, buf, _countof(d.text));
+		items.push_back(d);
+
+		MENUITEMINFOW set = {};
+		set.cbSize = sizeof(set);
+		set.fMask = MIIM_FTYPE | MIIM_DATA;
+		set.fType = (mii.fType & ~MFT_STRING) | MFT_OWNERDRAW;
+		set.dwItemData = reinterpret_cast<ULONG_PTR>(&items.back());
+		SetMenuItemInfoW(menu, i, TRUE, &set);
+
+		if (mii.hSubMenu) {
+			ConvertMenuToOwnerDraw(mii.hSubMenu, items);
+		}
+	}
+}
+
+bool HandleDarkMenuMeasure(HWND hwnd, MEASUREITEMSTRUCT* mi) {
+	if (!mi || mi->CtlType != ODT_MENU) {
+		return false;
+	}
+	const auto* d = reinterpret_cast<const DarkMenuItem*>(mi->itemData);
+	if (!d) {
+		return false;
+	}
+	if (d->sep) {
+		mi->itemHeight = 9;
+		mi->itemWidth = 80;
+		return true;
+	}
+	HDC dc = GetDC(hwnd);
+	HGDIOBJ oldF = SelectObject(dc, d->defItem ? g_menuBoldFont : g_menuFont);
+	RECT r = {};
+	DrawTextW(dc, d->text, -1, &r, DT_SINGLELINE | DT_CALCRECT);
+	SelectObject(dc, oldF);
+	ReleaseDC(hwnd, dc);
+	mi->itemHeight = 26;
+	mi->itemWidth = static_cast<UINT>((r.right - r.left) + (d->hasSub ? 64 : 52));
+	return true;
+}
+
+bool HandleDarkMenuDraw(const DRAWITEMSTRUCT* di) {
+	if (!di || di->CtlType != ODT_MENU) {
+		return false;
+	}
+	const auto* d = reinterpret_cast<const DarkMenuItem*>(di->itemData);
+	if (!d) {
+		return false;
+	}
+	constexpr COLORREF kMenuBg = RGB(31, 31, 36);
+	constexpr COLORREF kMenuBorder = RGB(52, 52, 60);
+	constexpr COLORREF kAccent = RGB(79, 193, 255);
+	constexpr COLORREF kAccentDim = RGB(34, 58, 76);
+	constexpr COLORREF kText = RGB(232, 232, 236);
+	constexpr COLORREF kDimText = RGB(144, 144, 154);
+
+	HDC dc = di->hDC;
+	RECT rc = di->rcItem;
+	const bool sel = (di->itemState & ODS_SELECTED) != 0;
+	const bool dis = (di->itemState & (ODS_DISABLED | ODS_GRAYED)) != 0;
+	const bool chk = (di->itemState & ODS_CHECKED) != 0 || d->checked;
+
+	HBRUSH bg = CreateSolidBrush((sel && !dis && !d->sep) ? kAccentDim : kMenuBg);
+	FillRect(dc, &rc, bg);
+	DeleteObject(bg);
+
+	if (d->sep) {
+		const int cy = (rc.top + rc.bottom) / 2;
+		RECT line = { rc.left + 8, cy, rc.right - 8, cy + 1 };
+		HBRUSH lb = CreateSolidBrush(kMenuBorder);
+		FillRect(dc, &line, lb);
+		DeleteObject(lb);
+		return true;
+	}
+	if (sel && !dis) {
+		RECT bar = { rc.left, rc.top + 3, rc.left + 2, rc.bottom - 3 };
+		HBRUSH ab = CreateSolidBrush(kAccent);
+		FillRect(dc, &bar, ab);
+		DeleteObject(ab);
+	}
+	if (chk) {
+		const int cy = (rc.top + rc.bottom) / 2;
+		HPEN cp = CreatePen(PS_SOLID, 2, dis ? kDimText : kAccent);
+		HGDIOBJ oldP = SelectObject(dc, cp);
+		POINT pts[3] = { { rc.left + 9, cy }, { rc.left + 12, cy + 3 }, { rc.left + 17, cy - 3 } };
+		Polyline(dc, pts, 3);
+		SelectObject(dc, oldP);
+		DeleteObject(cp);
+	}
+	RECT tr = { rc.left + 26, rc.top, rc.right - 16, rc.bottom };
+	SetBkMode(dc, TRANSPARENT);
+	SetTextColor(dc, dis ? kDimText : sel ? RGB(255, 255, 255) : kText);
+	HGDIOBJ oldF = SelectObject(dc, d->defItem ? g_menuBoldFont : g_menuFont);
+	DrawTextW(dc, d->text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+	SelectObject(dc, oldF);
+	return true;
+}
+
 void ShowContextMenu(HWND wnd, int slot) {
 	if (slot < 0 || slot >= kMaxSlots || !g_slots[slot].live) return;
 	HMENU menu = CreatePopupMenu();
@@ -613,6 +763,10 @@ void ShowContextMenu(HWND wnd, int slot) {
 		}
 	}
 	AppendMenuW(menu, MF_STRING, ID_CLOSE_BASE + slot, s.cb.closeLabel ? s.cb.closeLabel : L"Close");
+	EnableDarkMenus();
+	std::vector<DarkMenuItem> menuItems;
+	menuItems.reserve(256);
+	ConvertMenuToOwnerDraw(menu, menuItems);
 	POINT pt = {};
 	GetCursorPos(&pt);
 	SetForegroundWindow(wnd);
@@ -622,6 +776,12 @@ void ShowContextMenu(HWND wnd, int slot) {
 }
 
 LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+	if (msg == WM_MEASUREITEM) {
+		if (HandleDarkMenuMeasure(hwnd, reinterpret_cast<MEASUREITEMSTRUCT*>(lParam))) return TRUE;
+	}
+	if (msg == WM_DRAWITEM) {
+		if (HandleDarkMenuDraw(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam))) return TRUE;
+	}
 	if (msg == WM_TRAY_SET_NUMIC) {
 		if (!Pfn_Shell_NotifyIconW) return 0;
 		const int slot = static_cast<int>(HIWORD(wParam));

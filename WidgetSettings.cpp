@@ -383,6 +383,144 @@ LRESULT DrawCustomTrackbar(const NMCUSTOMDRAW& cd) {
 	return CDRF_DODEFAULT;
 }
 
+struct DarkMsgState {
+	const wchar_t* text;
+	int result;
+};
+
+LRESULT CALLBACK DarkMsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	auto* st = reinterpret_cast<DarkMsgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	switch (msg) {
+	case WM_PAINT: {
+		PAINTSTRUCT ps;
+		HDC dc = BeginPaint(hwnd, &ps);
+		RECT rc;
+		GetClientRect(hwnd, &rc);
+		FillRect(dc, &rc, g_winBrush);
+		RECT card = { 12, 12, rc.right - 12, rc.bottom - 52 };
+		HPEN pen = CreatePen(PS_SOLID, 1, kCardBorder);
+		HGDIOBJ oldP = SelectObject(dc, pen);
+		HGDIOBJ oldB = SelectObject(dc, g_cardBrush);
+		RoundRect(dc, card.left, card.top, card.right, card.bottom, 10, 10);
+		SelectObject(dc, oldB);
+		SelectObject(dc, oldP);
+		DeleteObject(pen);
+		if (st && st->text) {
+			RECT tr = { card.left + 14, card.top + 14, card.right - 14, card.bottom - 14 };
+			SetBkMode(dc, TRANSPARENT);
+			SetTextColor(dc, kText);
+			HGDIOBJ oldF = SelectObject(dc, g_uiFont);
+			DrawTextW(dc, st->text, -1, &tr, DT_LEFT | DT_WORDBREAK);
+			SelectObject(dc, oldF);
+		}
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+	case WM_ERASEBKGND:
+		return 1;
+	case WM_DRAWITEM: {
+		const auto& di = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+		HDC dc = di.hDC;
+		RECT rc = di.rcItem;
+		const bool pressed = (di.itemState & ODS_SELECTED) != 0;
+		const bool hovered = (g_hoverBtn == di.hwndItem);
+		const bool primary = (di.CtlID == IDYES);
+		FillRect(dc, &rc, g_winBrush);
+		HBRUSH bg = CreateSolidBrush(primary
+			? (pressed ? RGB(24, 78, 114) : hovered ? RGB(38, 118, 168) : RGB(30, 96, 138))
+			: (pressed ? kButtonPressed : hovered ? kButtonHover : kButtonBg));
+		HPEN pen = CreatePen(PS_SOLID, 1, primary ? kAccent : (hovered ? RGB(100, 100, 114) : kButtonBorder));
+		HGDIOBJ oldB = SelectObject(dc, bg);
+		HGDIOBJ oldP = SelectObject(dc, pen);
+		RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+		SelectObject(dc, oldB);
+		SelectObject(dc, oldP);
+		DeleteObject(bg);
+		DeleteObject(pen);
+		wchar_t label[32];
+		GetWindowTextW(di.hwndItem, label, _countof(label));
+		SetBkMode(dc, TRANSPARENT);
+		SetTextColor(dc, primary ? RGB(255, 255, 255) : kText);
+		HGDIOBJ oldF = SelectObject(dc, g_uiFont);
+		DrawTextW(dc, label, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+		SelectObject(dc, oldF);
+		return TRUE;
+	}
+	case WM_COMMAND: {
+		const int id = LOWORD(wp);
+		if (st && (id == IDYES || id == IDNO || id == IDCANCEL)) {
+			st->result = (id == IDYES) ? IDYES : IDNO;
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+	}
+	case WM_CLOSE:
+		if (st) st->result = IDNO;
+		DestroyWindow(hwnd);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void DarkCaption(HWND h);
+
+int DarkConfirmBox(HWND owner, const wchar_t* text, const wchar_t* title) {
+	HINSTANCE inst = reinterpret_cast<HINSTANCE>(&__ImageBase);
+	constexpr wchar_t kMsgClass[] = L"DesktopWidgetMsg";
+	WNDCLASSEXW wc = { sizeof(wc) };
+	if (!GetClassInfoExW(inst, kMsgClass, &wc)) {
+		wc.cbSize = sizeof(wc);
+		wc.lpfnWndProc = DarkMsgProc;
+		wc.hInstance = inst;
+		wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+		wc.lpszClassName = kMsgClass;
+		RegisterClassExW(&wc);
+	}
+	HDC sdc = GetDC(nullptr);
+	HGDIOBJ oldF = SelectObject(sdc, g_uiFont);
+	RECT tr = { 0, 0, 360, 0 };
+	DrawTextW(sdc, text, -1, &tr, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+	SelectObject(sdc, oldF);
+	ReleaseDC(nullptr, sdc);
+	const int cw = (tr.right - tr.left) + 52 < 340 ? 340 : (tr.right - tr.left) + 52;
+	const int ch = (tr.bottom - tr.top) + 104;
+	const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+	RECT need = { 0, 0, cw, ch };
+	AdjustWindowRectEx(&need, style, FALSE, WS_EX_DLGMODALFRAME);
+	HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kMsgClass, title, style, CW_USEDEFAULT, CW_USEDEFAULT,
+		need.right - need.left, need.bottom - need.top, owner, nullptr, inst, nullptr);
+	if (!dlg) return IDNO;
+	DarkCaption(dlg);
+	DarkMsgState st = { text, IDNO };
+	SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+	auto mkBtn = [&](int id, const wchar_t* label, int x) {
+		HWND b = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+			x, ch - 40, 80, 28, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+		SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), FALSE);
+		SetWindowLongPtrW(b, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DarkButtonProc));
+	};
+	mkBtn(IDYES, L"Yes", cw - 178);
+	mkBtn(IDNO, L"No", cw - 92);
+	RECT orc, drc;
+	GetWindowRect(owner, &orc);
+	GetWindowRect(dlg, &drc);
+	SetWindowPos(dlg, nullptr, (orc.left + orc.right - (drc.right - drc.left)) / 2,
+		(orc.top + orc.bottom - (drc.bottom - drc.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+	ShowWindow(dlg, SW_SHOW);
+	EnableWindow(owner, FALSE);
+	MSG m;
+	while (IsWindow(dlg) && GetMessageW(&m, nullptr, 0, 0)) {
+		if (!IsDialogMessageW(dlg, &m)) {
+			TranslateMessage(&m);
+			DispatchMessageW(&m);
+		}
+	}
+	EnableWindow(owner, TRUE);
+	SetForegroundWindow(owner);
+	return st.result;
+}
+
 void DarkCaption(HWND h) {
 	HMODULE m = LoadLibraryW(L"dwmapi.dll");
 	auto set = m ? reinterpret_cast<HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD)>(GetProcAddress(m, "DwmSetWindowAttribute")) : nullptr;
@@ -1078,9 +1216,9 @@ void OnCommand(int id, int code) {
 		InvalidateRect(g_wnd, &g_fanStatusRc, TRUE);
 		return;
 	} else if (id == kIdResetAll) {
-		if (MessageBoxW(g_wnd, L"Reset every widget setting (theme, colors, size, font, orientation, position, "
+		if (DarkConfirmBox(g_wnd, L"Reset every widget setting (theme, colors, size, font, orientation, position, "
 				L"behavior, panels) to the defaults and reconnect the fan sensor?\r\n"
-				L"The widget stays where it is on the screen.", L"Reset all settings", MB_YESNO | MB_ICONQUESTION) != IDYES) {
+				L"The widget stays where it is on the screen.", L"Reset all settings") != IDYES) {
 			return;
 		}
 		ResetSettings();
