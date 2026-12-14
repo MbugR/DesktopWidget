@@ -73,16 +73,21 @@ enum ControlId {
 
 constexpr UINT_PTR kStatusTimer = 1;
 
-// Colors of the window itself (always dark, like CAM).
-constexpr COLORREF kWinBg = RGB(24, 24, 27);
-constexpr COLORREF kCardBg = RGB(35, 35, 39);
-constexpr COLORREF kCardBorder = RGB(58, 58, 64);
-constexpr COLORREF kText = RGB(222, 222, 226);
-constexpr COLORREF kDimText = RGB(140, 140, 146);
-constexpr COLORREF kInputBg = RGB(22, 22, 25);
-constexpr COLORREF kButtonBg = RGB(50, 50, 56);
-constexpr COLORREF kButtonBorder = RGB(84, 84, 92);
+// Colors of the window itself (always dark, unified with DisplayColor).
+constexpr COLORREF kWinBg = RGB(20, 20, 24);
+constexpr COLORREF kCardBg = RGB(31, 31, 36);
+constexpr COLORREF kCardBorder = RGB(52, 52, 60);
+constexpr COLORREF kTrackBg = RGB(48, 48, 56);
+constexpr COLORREF kInputBg = RGB(22, 22, 26);
+constexpr COLORREF kInputBorder = RGB(62, 62, 72);
+constexpr COLORREF kButtonBg = RGB(44, 44, 52);
+constexpr COLORREF kButtonHover = RGB(56, 56, 66);
+constexpr COLORREF kButtonPressed = RGB(34, 34, 40);
+constexpr COLORREF kButtonBorder = RGB(74, 74, 86);
 constexpr COLORREF kAccent = RGB(79, 193, 255);
+constexpr COLORREF kAccentDim = RGB(34, 58, 76);
+constexpr COLORREF kText = RGB(232, 232, 236);
+constexpr COLORREF kDimText = RGB(144, 144, 154);
 
 // Layout: two columns of cards.
 constexpr int kMargin = 12;
@@ -153,15 +158,229 @@ using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
 SetWindowThemeFn g_setWindowTheme;
 bool g_setWindowThemeTried;
 
-void Unthemed(HWND h) {
+void ApplyWindowTheme(HWND h, const wchar_t* subApp) {
 	if (!g_setWindowThemeTried) {
 		g_setWindowThemeTried = true;
 		HMODULE m = LoadLibraryW(L"uxtheme.dll");
 		g_setWindowTheme = m ? reinterpret_cast<SetWindowThemeFn>(GetProcAddress(m, "SetWindowTheme")) : nullptr;
 	}
 	if (g_setWindowTheme) {
-		g_setWindowTheme(h, L"", L"");
+		g_setWindowTheme(h, subApp, nullptr);
 	}
+}
+
+void Unthemed(HWND h) {
+	ApplyWindowTheme(h, L"");
+}
+
+HWND g_hoverBtn;
+WNDPROC g_origBtnProc;
+WNDPROC g_origCheckProc;
+WNDPROC g_origComboProc;
+
+LRESULT CALLBACK DarkButtonProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_MOUSEMOVE) {
+		if (g_hoverBtn != hwnd) {
+			g_hoverBtn = hwnd;
+			TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+			TrackMouseEvent(&tme);
+			InvalidateRect(hwnd, nullptr, FALSE);
+		}
+	} else if (msg == WM_MOUSELEAVE) {
+		if (g_hoverBtn == hwnd) {
+			g_hoverBtn = nullptr;
+			InvalidateRect(hwnd, nullptr, FALSE);
+		}
+	}
+	return CallWindowProcW(g_origBtnProc, hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK DarkCheckRadioProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_ERASEBKGND) {
+		return 1;
+	}
+	if (msg == WM_PAINT) {
+		PAINTSTRUCT ps;
+		HDC dc = BeginPaint(hwnd, &ps);
+		RECT rc;
+		GetClientRect(hwnd, &rc);
+		FillRect(dc, &rc, g_cardBrush);
+		const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+		const bool isRadio = (style & 0x0F) == BS_AUTORADIOBUTTON || (style & 0x0F) == BS_RADIOBUTTON;
+		const bool checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
+		const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+		const int sz = 16;
+		const int bx = rc.left + 1;
+		const int by = (rc.top + rc.bottom - sz) / 2;
+		const COLORREF borderCol = checked ? kAccent : (GetFocus() == hwnd ? kAccent : (enabled ? kButtonBorder : RGB(56, 56, 62)));
+		if (isRadio) {
+			HBRUSH bg = CreateSolidBrush(kInputBg);
+			HPEN pen = CreatePen(PS_SOLID, checked ? 2 : 1, borderCol);
+			HGDIOBJ oldB = SelectObject(dc, bg);
+			HGDIOBJ oldP = SelectObject(dc, pen);
+			Ellipse(dc, bx, by, bx + sz, by + sz);
+			SelectObject(dc, oldB);
+			SelectObject(dc, oldP);
+			DeleteObject(bg);
+			DeleteObject(pen);
+			if (checked) {
+				HBRUSH dot = CreateSolidBrush(enabled ? kAccent : kDimText);
+				HPEN nullP = static_cast<HPEN>(GetStockObject(NULL_PEN));
+				oldB = SelectObject(dc, dot);
+				oldP = SelectObject(dc, nullP);
+				Ellipse(dc, bx + 4, by + 4, bx + sz - 4 + 1, by + sz - 4 + 1);
+				SelectObject(dc, oldB);
+				SelectObject(dc, oldP);
+				DeleteObject(dot);
+			}
+		} else {
+			HBRUSH bg = CreateSolidBrush(checked ? (enabled ? kAccent : RGB(72, 72, 80)) : kInputBg);
+			HPEN pen = CreatePen(PS_SOLID, 1, checked ? (enabled ? kAccent : RGB(72, 72, 80)) : borderCol);
+			HGDIOBJ oldB = SelectObject(dc, bg);
+			HGDIOBJ oldP = SelectObject(dc, pen);
+			RoundRect(dc, bx, by, bx + sz, by + sz, 4, 4);
+			SelectObject(dc, oldB);
+			SelectObject(dc, oldP);
+			DeleteObject(bg);
+			DeleteObject(pen);
+			if (checked) {
+				HPEN cp = CreatePen(PS_SOLID, 2, RGB(18, 20, 24));
+				HGDIOBJ oldCp = SelectObject(dc, cp);
+				POINT pts[3] = { { bx + 4, by + 8 }, { bx + 7, by + 11 }, { bx + 12, by + 5 } };
+				Polyline(dc, pts, 3);
+				SelectObject(dc, oldCp);
+				DeleteObject(cp);
+			}
+		}
+		wchar_t text[128];
+		GetWindowTextW(hwnd, text, _countof(text));
+		RECT tr = { bx + sz + 7, rc.top, rc.right, rc.bottom };
+		SetBkMode(dc, TRANSPARENT);
+		SetTextColor(dc, enabled ? kText : kDimText);
+		HGDIOBJ oldF = SelectObject(dc, g_uiFont);
+		DrawTextW(dc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+		SelectObject(dc, oldF);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+	LRESULT r = CallWindowProcW(g_origCheckProc, hwnd, msg, wp, lp);
+	if (msg == BM_SETCHECK || msg == WM_LBUTTONUP || msg == WM_KEYUP || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE) {
+		InvalidateRect(hwnd, nullptr, FALSE);
+	}
+	return r;
+}
+
+LRESULT CALLBACK DarkComboProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+	if (msg == WM_PAINT) {
+		PAINTSTRUCT ps;
+		HDC dc = BeginPaint(hwnd, &ps);
+		RECT rc;
+		GetClientRect(hwnd, &rc);
+		HBRUSH bg = CreateSolidBrush(kInputBg);
+		HPEN pen = CreatePen(PS_SOLID, 1, GetFocus() == hwnd ? kAccent : kInputBorder);
+		HGDIOBJ oldB = SelectObject(dc, bg);
+		HGDIOBJ oldP = SelectObject(dc, pen);
+		RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+		SelectObject(dc, oldB);
+		SelectObject(dc, oldP);
+		DeleteObject(bg);
+		DeleteObject(pen);
+
+		const LRESULT sel = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+		if (sel >= 0) {
+			wchar_t buf[256] = {};
+			const LRESULT len = SendMessageW(hwnd, CB_GETLBTEXTLEN, sel, 0);
+			if (len > 0 && len < 255) {
+				SendMessageW(hwnd, CB_GETLBTEXT, sel, reinterpret_cast<LPARAM>(buf));
+				RECT tr = { rc.left + 9, rc.top, rc.right - 24, rc.bottom };
+				SetBkMode(dc, TRANSPARENT);
+				SetTextColor(dc, IsWindowEnabled(hwnd) ? kText : kDimText);
+				HGDIOBJ oldF = SelectObject(dc, g_uiFont);
+				DrawTextW(dc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+				SelectObject(dc, oldF);
+			}
+		}
+		const int cx = rc.right - 13;
+		const int cy = (rc.top + rc.bottom) / 2 - 2;
+		HPEN apen = CreatePen(PS_SOLID, 1, kDimText);
+		HGDIOBJ oldAp = SelectObject(dc, apen);
+		POINT pts[3] = { { cx - 4, cy }, { cx, cy + 4 }, { cx + 4, cy } };
+		Polyline(dc, pts, 3);
+		SelectObject(dc, oldAp);
+		DeleteObject(apen);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+	if (msg == WM_ERASEBKGND) {
+		return 1;
+	}
+	return CallWindowProcW(g_origComboProc, hwnd, msg, wp, lp);
+}
+
+void SubclassCombo(HWND combo) {
+	ApplyWindowTheme(combo, L"DarkMode_CFD");
+	WNDPROC prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(combo, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DarkComboProc)));
+	if (!g_origComboProc) {
+		g_origComboProc = prev;
+	}
+}
+
+LRESULT DrawCustomTrackbar(const NMCUSTOMDRAW& cd) {
+	if (cd.dwDrawStage == CDDS_PREPAINT) {
+		return CDRF_NOTIFYITEMDRAW;
+	}
+	if (cd.dwDrawStage != CDDS_ITEMPREPAINT) {
+		return CDRF_DODEFAULT;
+	}
+	if (cd.dwItemSpec == TBCD_TICS) {
+		return CDRF_SKIPDEFAULT;
+	}
+	HDC dc = cd.hdc;
+	const bool disabled = !IsWindowEnabled(cd.hdr.hwndFrom);
+	if (cd.dwItemSpec == TBCD_CHANNEL) {
+		RECT tr = cd.rc;
+		const int cy = (tr.top + tr.bottom) / 2;
+		RECT track = { tr.left, cy - 2, tr.right, cy + 2 };
+		HBRUSH bg = CreateSolidBrush(kTrackBg);
+		HPEN nullP = static_cast<HPEN>(GetStockObject(NULL_PEN));
+		HGDIOBJ oldB = SelectObject(dc, bg);
+		HGDIOBJ oldP = SelectObject(dc, nullP);
+		RoundRect(dc, track.left, track.top, track.right, track.bottom, 4, 4);
+		SelectObject(dc, oldB);
+		DeleteObject(bg);
+
+		const LRESULT lo = SendMessageW(cd.hdr.hwndFrom, TBM_GETRANGEMIN, 0, 0);
+		const LRESULT hi = SendMessageW(cd.hdr.hwndFrom, TBM_GETRANGEMAX, 0, 0);
+		const LRESULT pos = SendMessageW(cd.hdr.hwndFrom, TBM_GETPOS, 0, 0);
+		if (hi > lo && pos > lo) {
+			const int w = track.right - track.left;
+			const int fillW = static_cast<int>((pos - lo) * w / (hi - lo));
+			RECT fill = { track.left, track.top, track.left + fillW, track.bottom };
+			HBRUSH fb = CreateSolidBrush(disabled ? RGB(72, 72, 80) : kAccent);
+			SelectObject(dc, fb);
+			RoundRect(dc, fill.left, fill.top, fill.right, fill.bottom, 4, 4);
+			SelectObject(dc, oldB);
+			DeleteObject(fb);
+		}
+		SelectObject(dc, oldP);
+		return CDRF_SKIPDEFAULT;
+	}
+	if (cd.dwItemSpec == TBCD_THUMB) {
+		const int cx = (cd.rc.left + cd.rc.right) / 2;
+		const int cy = (cd.rc.top + cd.rc.bottom) / 2;
+		const int r = 7;
+		HBRUSH tb = CreateSolidBrush(disabled ? RGB(105, 105, 114) : RGB(240, 242, 248));
+		HPEN tp = CreatePen(PS_SOLID, 2, disabled ? RGB(72, 72, 80) : kAccent);
+		HGDIOBJ oldB = SelectObject(dc, tb);
+		HGDIOBJ oldP = SelectObject(dc, tp);
+		Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+		SelectObject(dc, oldB);
+		SelectObject(dc, oldP);
+		DeleteObject(tb);
+		DeleteObject(tp);
+		return CDRF_SKIPDEFAULT;
+	}
+	return CDRF_DODEFAULT;
 }
 
 void DarkCaption(HWND h) {
@@ -203,20 +422,31 @@ HWND Add(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int
 
 HWND AddCheck(int id, const wchar_t* text, int x, int y, int w, bool checked, bool group = false) {
 	HWND c = Add(L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP | (group ? WS_GROUP : 0), x, y, w, 22, id);
-	Unthemed(c);
 	SendMessageW(c, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+	WNDPROC prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(c, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DarkCheckRadioProc)));
+	if (!g_origCheckProc) {
+		g_origCheckProc = prev;
+	}
 	return c;
 }
 
 HWND AddRadio(int id, const wchar_t* text, int x, int y, int w, bool checked, bool first) {
 	HWND c = Add(L"BUTTON", text, BS_AUTORADIOBUTTON | (first ? WS_GROUP | WS_TABSTOP : 0), x, y, w, 22, id);
-	Unthemed(c);
 	SendMessageW(c, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+	WNDPROC prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(c, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DarkCheckRadioProc)));
+	if (!g_origCheckProc) {
+		g_origCheckProc = prev;
+	}
 	return c;
 }
 
 HWND AddButton(int id, const wchar_t* text, int x, int y, int w, int h) {
-	return Add(L"BUTTON", text, BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, x, y, w, h, id);
+	HWND b = Add(L"BUTTON", text, BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, x, y, w, h, id);
+	WNDPROC prev = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(b, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(DarkButtonProc)));
+	if (!g_origBtnProc) {
+		g_origBtnProc = prev;
+	}
+	return b;
 }
 
 HWND AddTrackbar(int id, int x, int y, int w, int lo, int hi, int pos) {
@@ -402,7 +632,7 @@ void BuildControls() {
 	AddText(c.x + kPad, y + 4, L"Value font");
 	HWND combo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
 		c.x + kPad + 80, y, 180, 320, kIdFont);
-	Unthemed(combo);
+	SubclassCombo(combo);
 	FillFonts(combo);
 	AddCheck(kIdFontBold, L"Bold", c.x + kPad + 272, y + 1, 60, s.fontBold, true);
 	c.y = y + kRowH + 2;
@@ -443,7 +673,7 @@ void BuildControls() {
 	AddText(c.x + kPad, my + 4, L"Monitor");
 	HWND mcombo = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
 		c.x + kPad + 64, my, kColW - 2 * kPad - 64, 240, kIdMonitor);
-	Unthemed(mcombo);
+	SubclassCombo(mcombo);
 	FillMonitors(mcombo);
 	c.y = my + kRowH;
 	y = c.End();
@@ -571,7 +801,7 @@ void PaintWindow(HWND hwnd) {
 	HGDIOBJ oldBrush = SelectObject(dc, g_cardBrush);
 	for (int i = 0; i < g_cardCount; ++i) {
 		const RECT& r = g_cards[i].rc;
-		RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
+		RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10);
 	}
 	SelectObject(dc, oldBrush);
 	SelectObject(dc, oldPen);
@@ -626,11 +856,13 @@ void DrawButton(const DRAWITEMSTRUCT& di) {
 	RECT rc = di.rcItem;
 	const bool disabled = (di.itemState & ODS_DISABLED) != 0;
 	const bool pressed = (di.itemState & ODS_SELECTED) != 0;
+	const bool hovered = !disabled && (g_hoverBtn == di.hwndItem);
 	const int id = static_cast<int>(di.CtlID);
 	const bool pinned = IsAnchorButton(id) && CurrentSettings().anchor == id - kIdAnchorBase;
-	FillRect(dc, &rc, g_cardBrush);
-	HBRUSH bg = CreateSolidBrush(pressed ? RGB(38, 38, 42) : pinned ? RGB(36, 56, 70) : kButtonBg);
-	HPEN pen = CreatePen(PS_SOLID, 1, pinned ? kAccent : (di.itemState & ODS_FOCUS) ? RGB(140, 140, 150) : kButtonBorder);
+	const bool footer = (id == kIdResetAll || id == kIdClose);
+	FillRect(dc, &rc, footer ? g_winBrush : g_cardBrush);
+	HBRUSH bg = CreateSolidBrush(pressed ? kButtonPressed : pinned ? kAccentDim : hovered ? kButtonHover : kButtonBg);
+	HPEN pen = CreatePen(PS_SOLID, 1, pinned ? kAccent : (di.itemState & ODS_FOCUS) ? kAccent : hovered ? RGB(100, 100, 114) : kButtonBorder);
 	HGDIOBJ oldBrush = SelectObject(dc, bg);
 	HGDIOBJ oldPen = SelectObject(dc, pen);
 	RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
@@ -933,6 +1165,14 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 			OnTrackbar(reinterpret_cast<HWND>(lParam));
 		}
 		return 0;
+	case WM_NOTIFY: {
+		const auto* nm = reinterpret_cast<const NMHDR*>(lParam);
+		if (nm && nm->code == NM_CUSTOMDRAW &&
+				(nm->idFrom == kIdOpacity || nm->idFrom == kIdScale || nm->idFrom == kIdAnchorMargin)) {
+			return DrawCustomTrackbar(*reinterpret_cast<const NMCUSTOMDRAW*>(lParam));
+		}
+		break;
+	}
 	case WM_TIMER:
 		if (wParam == kStatusTimer) {
 			RefreshExternalState();
@@ -943,6 +1183,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		DestroyWindow(hwnd);
 		return 0;
 	case WM_DESTROY:
+		g_hoverBtn = nullptr;
 		g_wnd = nullptr;
 		return 0;
 	case WM_NCDESTROY:
