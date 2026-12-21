@@ -735,8 +735,11 @@ void SampleAll() {
 		SampleFans();
 	}
 	if (Wants(kGpuLoad) || Wants(kGpuTemp) || Wants(kGpuClock) || Wants(kGpuFan) || Wants(kVramUsed) || Wants(kVramLoad)) {
-		if (!g_gpuTried) {
+		static ULONGLONG s_lastGpuTry = 0;
+		const ULONGLONG now = GetTickCount64();
+		if (!g_gpu.ok && (!g_gpuTried || (now - s_lastGpuTry) >= 5000)) {
 			g_gpuTried = true;
+			s_lastGpuTry = now;
 			Gpu_Open(g_gpu);
 		}
 		GpuReading r;

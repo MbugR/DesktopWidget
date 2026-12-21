@@ -403,10 +403,24 @@ bool Gpu_Sample(GpuSensor& s, GpuReading& out) {
 	if (!s.ok) {
 		return false;
 	}
-	const auto query = reinterpret_cast<QueryAdapterInfoFn>(s.queryAdapterInfo);
+	auto query = reinterpret_cast<QueryAdapterInfoFn>(s.queryAdapterInfo);
 
 	D3DKMT_ADAPTER_PERFDATA perf = {};
 	D3DKMT_QUERYADAPTERINFO q = { s.adapter, KMTQAITYPE_ADAPTERPERFDATA, &perf, sizeof(perf) };
+	if (query(&q) != 0) {
+		// Check if the adapter handle went stale after a GPU driver update or TDR.
+		D3DKMT_ADAPTERTYPE type = {};
+		D3DKMT_QUERYADAPTERINFO qt = { s.adapter, KMTQAITYPE_ADAPTERTYPE, &type, sizeof(type) };
+		if (query(&qt) != 0) {
+			Gpu_Close(s);
+			if (!Gpu_Open(s)) {
+				return false;
+			}
+			query = reinterpret_cast<QueryAdapterInfoFn>(s.queryAdapterInfo);
+			ZeroMemory(&perf, sizeof(perf));
+			q = { s.adapter, KMTQAITYPE_ADAPTERPERFDATA, &perf, sizeof(perf) };
+		}
+	}
 	if (query(&q) == 0) {
 		// Temperature is in tenths of a degree C; 0 = not reported.
 		if (perf.Temperature > 0) {
