@@ -5,11 +5,15 @@
 #include <psapi.h>
 #include <winternl.h>
 #include <d3dkmthk.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 
 #include "Sensors.h"
 
 #include <cstdio>
+#include <cwchar>
 #include <intrin.h>
+#include <vector>
 
 namespace {
 
@@ -118,6 +122,100 @@ LONGLONG GpuNodeRunningTime(const GpuSensor& s, ULONG node) {
 		return 0;
 	}
 	return q.QueryResult.NodeInformation.GlobalInformation.RunningTime.QuadPart;
+}
+
+using PdhOpenQueryFn = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
+using PdhAddEnglishCounterFn = PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
+using PdhCollectQueryDataFn = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+using PdhGetFormattedCounterArrayFn = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
+using PdhCloseQueryFn = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+
+// Task Manager / HAGS-compatible GPU utilization via PDH "\GPU Engine(*)\Utilization Percentage".
+// Loaded dynamically so systems with perf counters disabled still fall back to D3DKMT.
+void GpuPdh_Open(GpuSensor& s) {
+	HMODULE pdh = LoadLibraryW(L"pdh.dll");
+	if (!pdh) {
+		return;
+	}
+	auto openQ = reinterpret_cast<PdhOpenQueryFn>(GetProcAddress(pdh, "PdhOpenQueryW"));
+	auto addC = reinterpret_cast<PdhAddEnglishCounterFn>(GetProcAddress(pdh, "PdhAddEnglishCounterW"));
+	s.pdhCollect = GetProcAddress(pdh, "PdhCollectQueryData");
+	s.pdhGetArray = GetProcAddress(pdh, "PdhGetFormattedCounterArrayW");
+	s.pdhClose = GetProcAddress(pdh, "PdhCloseQuery");
+	if (!openQ || !addC || !s.pdhCollect || !s.pdhGetArray || !s.pdhClose) {
+		return;
+	}
+	PDH_HQUERY q = nullptr;
+	if (openQ(nullptr, 0, &q) != ERROR_SUCCESS || !q) {
+		return;
+	}
+	wchar_t path[128];
+	swprintf_s(path, L"\\GPU Engine(*luid_0x%08X_0x%08X*)\\Utilization Percentage",
+		static_cast<unsigned int>(s.luid.HighPart),
+		static_cast<unsigned int>(s.luid.LowPart));
+	PDH_HCOUNTER c = nullptr;
+	if (addC(q, path, 0, &c) != ERROR_SUCCESS || !c) {
+		reinterpret_cast<PdhCloseQueryFn>(s.pdhClose)(q);
+		return;
+	}
+	s.pdhQuery = q;
+	s.pdhCounter = c;
+	s.pdhPrimed = (reinterpret_cast<PdhCollectQueryDataFn>(s.pdhCollect)(q) == ERROR_SUCCESS);
+}
+
+bool GpuPdh_Sample(GpuSensor& s, double& pctOut) {
+	if (!s.pdhQuery || !s.pdhCounter || !s.pdhCollect || !s.pdhGetArray) {
+		return false;
+	}
+	if (reinterpret_cast<PdhCollectQueryDataFn>(s.pdhCollect)(static_cast<PDH_HQUERY>(s.pdhQuery)) != ERROR_SUCCESS) {
+		return false;
+	}
+	if (!s.pdhPrimed) {
+		s.pdhPrimed = true;
+		return false;
+	}
+	auto getArr = reinterpret_cast<PdhGetFormattedCounterArrayFn>(s.pdhGetArray);
+	DWORD bufSize = 0;
+	DWORD count = 0;
+	PDH_STATUS st = getArr(static_cast<PDH_HCOUNTER>(s.pdhCounter), PDH_FMT_DOUBLE, &bufSize, &count, nullptr);
+	if (st == ERROR_SUCCESS && count == 0) {
+		pctOut = 0.0;
+		return true;
+	}
+	if (st != PDH_MORE_DATA || bufSize == 0) {
+		return false;
+	}
+	std::vector<BYTE> buf(bufSize);
+	auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
+	st = getArr(static_cast<PDH_HCOUNTER>(s.pdhCounter), PDH_FMT_DOUBLE, &bufSize, &count, items);
+	if (st != ERROR_SUCCESS) {
+		return false;
+	}
+	double engSum[kGpuMaxNodes] = {};
+	for (DWORD i = 0; i < count; ++i) {
+		if (!items[i].szName) {
+			continue;
+		}
+		const wchar_t* p = wcsstr(items[i].szName, L"_eng_");
+		if (!p) {
+			continue;
+		}
+		const int eng = _wtoi(p + 5);
+		if (eng >= 0 && eng < kGpuMaxNodes && items[i].FmtValue.doubleValue > 0.0) {
+			engSum[eng] += items[i].FmtValue.doubleValue;
+		}
+	}
+	double best = 0.0;
+	for (int e = 0; e < kGpuMaxNodes; ++e) {
+		if (engSum[e] > best) {
+			best = engSum[e];
+		}
+	}
+	if (best > 100.0) {
+		best = 100.0;
+	}
+	pctOut = best;
+	return true;
 }
 
 using GetIfTable2Fn = decltype(&GetIfTable2);
@@ -390,6 +488,7 @@ bool Gpu_Open(GpuSensor& s) {
 	if (s.nodeCount > kGpuMaxNodes) {
 		s.nodeCount = kGpuMaxNodes;
 	}
+	GpuPdh_Open(s);
 	return true;
 }
 
@@ -489,8 +588,13 @@ bool Gpu_Sample(GpuSensor& s, GpuReading& out) {
 		s.prevRunning[n] = run;
 	}
 	if (s.primed) {
-		int pct = static_cast<int>(best * 100.0 + 0.5);
+		double pdhBest = 0.0;
+		const double pctVal = GpuPdh_Sample(s, pdhBest) ? (pdhBest > best * 100.0 ? pdhBest : best * 100.0) : (best * 100.0);
+		int pct = static_cast<int>(pctVal + 0.5);
 		out.loadPct = pct > 100 ? 100 : pct;
+	} else {
+		double unused = 0.0;
+		GpuPdh_Sample(s, unused);
 	}
 	s.prevQpc = now;
 	s.primed = true;
@@ -498,6 +602,9 @@ bool Gpu_Sample(GpuSensor& s, GpuReading& out) {
 }
 
 void Gpu_Close(GpuSensor& s) {
+	if (s.pdhQuery && s.pdhClose) {
+		reinterpret_cast<PdhCloseQueryFn>(s.pdhClose)(static_cast<PDH_HQUERY>(s.pdhQuery));
+	}
 	if (s.ok) {
 		CloseAdapterHandle(s.closeAdapter, s.adapter);
 	}

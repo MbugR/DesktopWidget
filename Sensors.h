@@ -118,6 +118,12 @@ struct GpuSensor {
 	FARPROC queryAdapterInfo;
 	FARPROC queryStatistics;
 	FARPROC closeAdapter;
+	HANDLE pdhQuery;
+	HANDLE pdhCounter;
+	bool pdhPrimed;
+	FARPROC pdhCollect;
+	FARPROC pdhGetArray;
+	FARPROC pdhClose;
 };
 
 struct GpuReading {
